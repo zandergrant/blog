@@ -2,16 +2,20 @@
 
 // ---------- tiny raw JSON reader (framework-free) ----------
 async function readJsonBody(req) {
-  return new Promise((resolve) => {
-    try {
-      let data = '';
-      req.on('data', (c) => (data += c));
-      req.on('end', () => {
-        if (!data) return resolve({});
-        try { resolve(JSON.parse(data)); } catch { resolve({ _raw: data }); }
-      });
-    } catch { resolve({}); }
-  });
+  try {
+    if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+      return Buffer.byteLength(JSON.stringify(req.body))<=2048 ? req.body : null;
+    }
+    if (typeof req.body==='string'||Buffer.isBuffer(req.body)) {
+      return Buffer.byteLength(req.body)<=2048 ? JSON.parse(req.body.toString()) : null;
+    }
+    const chunks=[];let size=0;
+    for await (const chunk of req) {
+      const bytes=Buffer.from(chunk);size+=bytes.length;
+      if(size>2048)return null;chunks.push(bytes);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch { return null; }
 }
 
 // ---------- validator + sensible defaults ----------
@@ -112,10 +116,11 @@ async function geminiGenerate({ apiKey, model, date, userId, strict = false }) {
   const prompt = buildPrompt(date, userId, strict);
 
   const resp = await fetch(
-    `${API_BASE}/v1/models/${model}:generateContent?key=${apiKey}`,
+    `${API_BASE}/v1/models/${model}:generateContent`,
     {
       method:'POST',
-      headers:{ 'Content-Type':'application/json' },
+      headers:{ 'Content-Type':'application/json', 'x-goog-api-key':apiKey },
+      signal:AbortSignal.timeout(20000),
       body: JSON.stringify({
         contents: [{ role:'user', parts:[{ text: prompt }] }],
         generationConfig: { temperature: 0.9, maxOutputTokens: 1800 }
@@ -170,117 +175,48 @@ async function geminiGenerate({ apiKey, model, date, userId, strict = false }) {
   return ai;
 }
 
-// ---------- main handler ----------
-export default async function handler(req, res) {
-  // CORS — keep wide until everything’s stable, then tighten to your GH origin
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST,OPTIONS,GET');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  if (req.method === 'OPTIONS') return res.status(200).end();
-
-  // Accept several env var names
-  const apiKey =
-    process.env.GOOGLE_API_KEY ||
-    process.env.GEMINI_API_KEY ||
-    process.env.GOOGLE_GENAI_API_KEY ||
-    process.env.GOOGLE_GENERATIVE_AI_API_KEY;
-
-  const keyName =
-    (process.env.GOOGLE_API_KEY && 'GOOGLE_API_KEY') ||
-    (process.env.GEMINI_API_KEY && 'GEMINI_API_KEY') ||
-    (process.env.GOOGLE_GENAI_API_KEY && 'GOOGLE_GENAI_API_KEY') ||
-    (process.env.GOOGLE_GENERATIVE_AI_API_KEY && 'GOOGLE_GENERATIVE_AI_API_KEY') ||
-    null;
-
-  // GET = quick diag
-  if (req.method === 'GET') {
-    return res.status(200).json({
-      ok: true,
-      info: 'Use POST for generation.',
-      hasKey: Boolean(apiKey),
-      keyName,
-      endpoint: 'v1',
-      autoDiscover: true
+// Database-backed, atomic allowance and date cache. No privileged database key is shared.
+async function quota(date,payload=null){
+  const url=process.env.BLOG_QUOTA_URL,key=process.env.BLOG_QUOTA_PUBLIC_KEY,capability=process.env.BLOG_QUOTA_CAPABILITY;
+  if(!url||!key||!capability)return null;
+  try{
+    const response=await fetch(url.replace(/\/$/,'')+'/rest/v1/rpc/legacy_blog_brief',{
+      method:'POST',headers:{apikey:key,Authorization:'Bearer '+key,'Content-Type':'application/json'},
+      body:JSON.stringify({p_capability:capability,p_day:date,p_payload:payload}),signal:AbortSignal.timeout(8000),redirect:'error'
     });
-  }
-
-  if (req.method !== 'POST') {
-    return res.status(200).json({ status:'error', error:'Use POST' });
-  }
-
-  const body   = await readJsonBody(req);
-  const date   = (body && body.date)   || new Date().toISOString().slice(0,10);
-  const userId = (body && body.userId) || 'anon';
-
-  // No key → mock so UI renders
-  if (!apiKey || apiKey.length < 10) {
-    const { out } = coerceOutput({}, date);
-    return res.status(200).json({
-      status:'mock',
-      ...out,
-      debug:{ hasKey:false, keyName, userIdPreview:String(userId).slice(0,16) }
-    });
-  }
-
-  // 1) List models visible to THIS key and pick one that supports generateContent
-  const API_BASE = 'https://generativelanguage.googleapis.com';
-  let pickedModel = '';
-  try {
-    const listResp = await fetch(`${API_BASE}/v1/models?key=${apiKey}`);
-    const listText = await listResp.text();
-    if (!listResp.ok) throw new Error(`listModels ${listResp.status}: ${listText.slice(0,300)}`);
-    const listed = JSON.parse(listText);
-    const models = Array.isArray(listed?.models) ? listed.models : [];
-
-    const supports = m => {
-      const methods = m?.supportedGenerationMethods || m?.supportedMethods || [];
-      return Array.isArray(methods) && methods.includes('generateContent');
-    };
-
-    // Prefer 2.5 / 1.5 flash/pro; otherwise any generateContent model
-    const prefer = models.filter(m =>
-      /gemini-((2(\.5)?)|1\.5)-(flash|pro)/.test(m?.name || '') && supports(m)
-    );
-    const general = models.filter(supports);
-
-    pickedModel = (prefer[0]?.name || general[0]?.name || '').replace(/^models\//, '');
-    if (!pickedModel) throw new Error('No model with generateContent available to this key.');
-  } catch (e) {
-    const { out } = coerceOutput({}, date);
-    return res.status(200).json({
-      status:'fallback', ...out,
-      debug:{ step:'listModels', error:String(e), hasKey:true, keyName }
-    });
-  }
-
-  // 2) Generate → validate; if thin, retry once with stricter prompt
-  try {
-    let ai = await geminiGenerate({ apiKey, model: pickedModel, date, userId, strict: false });
-    let { out, ok } = coerceOutput(ai, date);
-
-    if (!ok) {
-      // one retry with stricter minimums
-      ai = await geminiGenerate({ apiKey, model: pickedModel, date, userId, strict: true });
-      ({ out, ok } = coerceOutput(ai, date));
-    }
-
-    return res.status(200).json({
-      status: ok ? 'ok' : 'fallback',
-      ...out,
-      debug: { hasKey:true, keyName, pickedModel, validated: ok }
-    });
-  } catch (err) {
-    const { out } = coerceOutput({}, date);
-    return res.status(200).json({
-      status:'fallback',
-      ...out,
-      debug:{
-        step:'generate',
-        pickedModel,
-        error: String(err),
-        status: err?._status || null,
-        bodySample: err?._body || err?._sample || null
-      }
-    });
-  }
+    if(!response.ok)return null;
+    return await response.json();
+  }catch{return null;}
+}
+export default async function handler(req,res){
+  res.setHeader('Access-Control-Allow-Origin','*');
+  res.setHeader('Access-Control-Allow-Methods','POST,OPTIONS,GET');
+  res.setHeader('Access-Control-Allow-Headers','Content-Type');
+  res.setHeader('Cache-Control','no-store');
+  if(req.method==='OPTIONS')return res.status(200).end();
+  if(req.method==='GET')return res.status(200).json({ok:true,info:'Use POST for daily content.',costGuard:true});
+  if(req.method!=='POST')return res.status(405).json({error:'Use POST'});
+  const body=await readJsonBody(req),today=new Date().toISOString().slice(0,10);
+  if(!body||Array.isArray(body)||typeof body!=='object')return res.status(400).json({error:'Invalid request'});
+  const date=body.date??today;
+  if(typeof date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(Date.parse(date))||new Date(date).toISOString().slice(0,10)!==date||date>today||date<'2000-01-01')return res.status(400).json({error:'Invalid date'});
+  const fallback=()=>res.status(200).json({status:'fallback',...coerceOutput({},date).out});
+  const apiKey=process.env.GEMINI_API_KEY||process.env.GOOGLE_API_KEY||process.env.GOOGLE_GENAI_API_KEY||process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+  if(!apiKey)return fallback();
+  const guard=await quota(date);
+  if(guard?.status==='cached'&&guard.payload?.research&&Array.isArray(guard.payload?.concepts))return res.status(200).json({status:'ok',...guard.payload});
+  if(guard?.status!=='reserved')return fallback(); // Includes unavailable database and exhausted allowance.
+  try{
+    const list=await fetch('https://generativelanguage.googleapis.com/v1/models',{headers:{'x-goog-api-key':apiKey},signal:AbortSignal.timeout(8000),redirect:'error'});
+    if(!list.ok)return fallback();
+    const json=await list.json();
+    const models=(Array.isArray(json.models)?json.models:[]).filter(m=>/^models\/gemini-\d+(?:\.\d+)?-flash(?:-lite)?$/.test(m.name||'')&&m.supportedGenerationMethods?.includes('generateContent'));
+    const picked=models.find(m=>m.name.endsWith('-flash-lite'))||models[0];
+    if(!picked)return fallback();
+    // A reservation authorizes exactly one generation; no retries or premium Pro models.
+    const ai=await geminiGenerate({apiKey,model:picked.name.replace(/^models\//,''),date,userId:'daily-brief',strict:false});
+    const {out,ok}=coerceOutput(ai,date);
+    if(ok)await quota(date,out);
+    return res.status(200).json({status:ok?'ok':'fallback',...out});
+  }catch{return fallback();}
 }
